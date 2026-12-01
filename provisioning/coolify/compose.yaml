@@ -19,7 +19,10 @@ x-common: &common
 
 x-rails: &rails
   RAILS_ENV: production
-  RUN_MIGRATIONS: "true"
+  # Only the evo-crm web process owns Rails schema preparation. Every other
+  # Rails process either waits for its dedicated one-shot job or never mutates
+  # schema during normal startup.
+  RUN_MIGRATIONS: "false"
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
   POSTGRES_DATABASE: ${POSTGRES_DATABASE:?}
@@ -116,7 +119,7 @@ services:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
 
-  auth-migration-stamp:
+  auth-migration-init:
     <<: *common
     restart: "no"
     exclude_from_hc: true
@@ -126,8 +129,11 @@ services:
       <<: *rails
       REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/1
       DOORKEEPER_JWT_SECRET_KEY: ${DOORKEEPER_JWT_SECRET_KEY:?}
-    entrypoint: [bundle]
-    command: [exec, rails, runner, /opt/artgenial/mark_auth_migrations.rb]
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        bundle exec rails runner /opt/artgenial/mark_auth_migrations.rb
+        exec bundle exec rails db:migrate
     depends_on:
       crm-schema-init: {condition: service_completed_successfully}
 
@@ -175,14 +181,12 @@ services:
       - -c
       - |
         rm -f /rails/tmp/pids/server.pid
-        bundle exec rails db:create
-        bundle exec rails db:migrate
         bundle exec rails runner /opt/artgenial/bootstrap_auth.rb
         exec bundle exec rails server -b 0.0.0.0 -p 3001
     volumes:
       - auth_storage:/rails/storage
     depends_on:
-      auth-migration-stamp: {condition: service_completed_successfully}
+      auth-migration-init: {condition: service_completed_successfully}
       flow-db-init: {condition: service_completed_successfully}
       redis: {condition: service_healthy}
     healthcheck:
@@ -216,6 +220,7 @@ services:
     expose: ["3000"]
     environment:
       <<: [*rails, *mail]
+      RUN_MIGRATIONS: "true"
       REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
       AUTH_SERVICE_URL: ${AUTH_SERVICE_URL:?}
       CORS_ORIGINS: ${CORS_ORIGINS:?}
@@ -302,7 +307,7 @@ services:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?}
     depends_on:
-      auth-migration-stamp: {condition: service_completed_successfully}
+      auth-migration-init: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
     healthcheck:
       test: [CMD, wget, -q, --spider, http://127.0.0.1:5555/health]
@@ -310,13 +315,15 @@ services:
       timeout: 5s
       retries: 10
 
-  evo-processor:
+  processor-migration-init:
     <<: *common
+    restart: "no"
+    exclude_from_hc: true
     image: ${PROCESSOR_IMAGE:?}
-    expose: ["8000"]
+    cpus: 0.5
     entrypoint: [sh, /opt/artgenial/processor-entrypoint.sh]
-    command: [sh, -ec, 'alembic upgrade head; python -m scripts.run_seeders; exec uvicorn src.main:app --host "$$HOST" --port "$$PORT"']
-    environment:
+    command: [sh, -ec, 'alembic upgrade head; exec python -m scripts.run_seeders']
+    environment: &processor_environment
       POSTGRES_USERNAME: ${POSTGRES_USERNAME:?}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DATABASE: ${POSTGRES_DATABASE:?}
@@ -335,9 +342,21 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?}
       API_URL: ${API_URL:?}
       APP_URL: ${APP_URL:?}
+    depends_on:
+      crm-schema-init: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+
+  evo-processor:
+    <<: *common
+    image: ${PROCESSOR_IMAGE:?}
+    expose: ["8000"]
+    entrypoint: [sh, /opt/artgenial/processor-entrypoint.sh]
+    command: [uvicorn, src.main:app, --host, "$$HOST", --port, "$$PORT"]
+    environment: *processor_environment
     volumes:
       - processor_logs:/app/logs
     depends_on:
+      processor-migration-init: {condition: service_completed_successfully}
       evo-auth: {condition: service_healthy}
       redis: {condition: service_healthy}
     healthcheck:
@@ -418,13 +437,16 @@ services:
       retries: 10
       start_period: 60s
 
-  evo-flow:
+  flow-migration-init:
     <<: *common
+    restart: "no"
+    exclude_from_hc: true
     image: ${FLOW_IMAGE:?}
-    expose: ["3334"]
+    cpus: 0.5
     entrypoint: [sh, /opt/artgenial/flow-entrypoint.sh]
-    environment:
+    environment: &flow_environment
       NODE_ENV: production
+      FLOW_RUN_MIGRATIONS: "true"
       RUN_MODE: api
       QUEUE_MODE: direct
       STORAGE_MODE: clickhouse
@@ -455,9 +477,21 @@ services:
       EVOAI_CRM_BASE_URL: http://evo-crm:3000
       EVOAI_CRM_API_TOKEN: ${EVOAI_CRM_API_TOKEN:?}
     depends_on:
+      flow-db-init: {condition: service_completed_successfully}
+      postgres: {condition: service_healthy}
+
+  evo-flow:
+    <<: *common
+    image: ${FLOW_IMAGE:?}
+    expose: ["3334"]
+    entrypoint: [sh, /opt/artgenial/flow-entrypoint.sh]
+    environment:
+      <<: *flow_environment
+      FLOW_RUN_MIGRATIONS: "false"
+    depends_on:
+      flow-migration-init: {condition: service_completed_successfully}
       clickhouse: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
-      flow-db-init: {condition: service_completed_successfully}
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
     healthcheck:

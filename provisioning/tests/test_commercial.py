@@ -202,7 +202,7 @@ class CommercialInstallerTest(unittest.TestCase):
             "EVOAI_CRM_API_TOKEN": {"evo-auth", "evo-crm", "evo-crm-sidekiq", "evo-flow"},
             "AUTH_APIKEY_INTEGRATION_LOCAL": {"evo-crm", "evo-crm-sidekiq", "evo-flow"},
             "EVOLUTION_ADMIN_SECRET": {"evo-crm", "evo-crm-sidekiq"},
-            "EVOLUTION_WEBHOOK_SECRET": {"evo-crm"},
+            "EVOLUTION_WEBHOOK_SECRET": {"evo-crm", "evo-crm-sidekiq"},
             "SMTP_PASSWORD": install.SMTP_SERVICES,
             "RABBITMQ_DEFAULT_PASS": {"rabbitmq", "evo-flow"},
             "CLICKHOUSE_PASSWORD": {"clickhouse", "evo-flow"},

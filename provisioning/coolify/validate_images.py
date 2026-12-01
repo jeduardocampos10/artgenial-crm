@@ -3,27 +3,36 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
-import sys
 from pathlib import Path
 
-IMAGE_VARIABLES = (
-    "AUTH_IMAGE",
-    "CRM_IMAGE",
-    "FRONTEND_IMAGE",
-    "CORE_IMAGE",
-    "PROCESSOR_IMAGE",
-    "BOT_RUNTIME_IMAGE",
-    "EVOLUTION_API_IMAGE",
-    "FLOW_IMAGE",
-)
+try:  # Supports both ``python path/to/script.py`` and package imports in tests.
+    from .hml_release_receipt import COMPONENTS, load_receipt
+except ImportError:  # pragma: no cover - exercised by the documented CLI path.
+    from hml_release_receipt import COMPONENTS, load_receipt
 
-# A digest is content-addressed. A full 40-character commit tag is accepted for
-# CI outputs because workflows publish exactly github.sha and never publish on PRs.
+IMAGE_REPOSITORIES = {
+    "AUTH_IMAGE": "auth",
+    "CRM_IMAGE": "crm",
+    "FRONTEND_IMAGE": "frontend",
+    "CORE_IMAGE": "core",
+    "PROCESSOR_IMAGE": "processor",
+    "BOT_RUNTIME_IMAGE": "bot-runtime",
+    "EVOLUTION_API_IMAGE": "evolution-api",
+    "FLOW_IMAGE": "flow",
+}
+IMAGE_VARIABLES = tuple(IMAGE_REPOSITORIES)
+if IMAGE_REPOSITORIES != {variable: component for component, variable in COMPONENTS.items()}:
+    raise RuntimeError("receipt and image validator component mappings diverged")
+
+# Tags, including full commit tags, are mutable registry pointers. Releases must
+# use an OCI digest bound to the exact component repository so, for example, a
+# Flow image cannot be configured as the CRM image.
 IMMUTABLE_REF = re.compile(
-    r"^ghcr\.io/jeduardocampos10/artgenial-hml-[a-z0-9-]+"
-    r"(?::[0-9a-f]{40}|@sha256:[0-9a-f]{64})$"
+    r"^ghcr\.io/jeduardocampos10/artgenial-hml-([a-z0-9-]+)"
+    r"@sha256:[0-9a-f]{64}$"
 )
 
 
@@ -40,30 +49,53 @@ def read_env(path: Path) -> dict[str, str]:
 
 def validate(values: dict[str, str]) -> list[str]:
     errors = []
-    for variable in IMAGE_VARIABLES:
+    for variable, component in IMAGE_REPOSITORIES.items():
         value = values.get(variable, "")
-        if not IMMUTABLE_REF.fullmatch(value):
+        match = IMMUTABLE_REF.fullmatch(value)
+        if not match or match.group(1) != component:
             errors.append(
-                f"{variable} must be a GHCR sha256 digest or a full 40-character commit tag"
+                f"{variable} must reference its GHCR component image pinned by sha256 digest"
             )
     return errors
 
 
-def main(argv: list[str]) -> int:
-    values = dict(os.environ)
-    if len(argv) == 2:
-        values.update(read_env(Path(argv[1])))
-    elif len(argv) > 2:
-        print(f"usage: {argv[0]} [coolify.env]", file=sys.stderr)
-        return 2
-
+def validate_release(values: dict[str, str], receipt: dict[object, object]) -> list[str]:
+    """Fail closed unless the exported values exactly match a valid CI receipt."""
     errors = validate(values)
+    try:
+        images = receipt["images"]
+    except (KeyError, TypeError):
+        return errors + ["release receipt has no images"]
+    if not isinstance(images, list):
+        return errors + ["release receipt images must be a list"]
+    by_variable = {
+        image.get("variable"): image.get("reference")
+        for image in images
+        if isinstance(image, dict)
+    }
+    for variable in IMAGE_VARIABLES:
+        if by_variable.get(variable) != values.get(variable):
+            errors.append(f"{variable} does not exactly match the release receipt")
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env", required=True, type=Path, help="non-secret exported image variables")
+    parser.add_argument("--receipt", required=True, type=Path, help="CI release receipt JSON")
+    args = parser.parse_args()
+    values = dict(os.environ)
+    try:
+        values.update(read_env(args.env))
+        receipt = load_receipt(args.receipt)
+    except ValueError as exc:
+        parser.error(str(exc))
+    errors = validate_release(values, receipt)
     if errors:
-        print("\n".join(f"ERROR: {error}" for error in errors), file=sys.stderr)
-        return 1
-    print("All homologation application images are immutable.")
+        parser.error("; ".join(errors))
+    print("All homologation image variables exactly match a valid CI release receipt.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main())

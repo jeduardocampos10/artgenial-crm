@@ -96,11 +96,11 @@ Não recrie instâncias e não apague `evolution_instances`, Redis ou schema `ev
 
 - PRs dos componentes integrados nas branches de homologação corretas.
 - Root CI e testes de provisioning verdes.
-- Oito imagens por digest SHA-256 ou tag de commit completo.
+- Oito imagens por digest SHA-256, emitidos pela CI para o commit aprovado.
 - Pull real das imagens comprovado.
 - Todas as variáveis exigidas presentes no recurso correto.
-- Jobs na ordem `crm-schema-init` → `auth-migration-stamp`, com `flow-db-init` após Postgres.
-- Apenas `evo-crm` web com `RUN_MIGRATIONS=true`; Sidekiq com `false`.
+- Jobs na ordem `crm-schema-init` → `auth-migration-init`; `flow-db-init` → `flow-migration-init`; e `processor-migration-init` após o schema mestre.
+- Apenas `evo-crm` web com `RUN_MIGRATIONS=true`; Auth, Sidekiq, Processor e Flow não alteram schema no startup permanente.
 - Rollback documentado e compatível com o schema.
 
 ## 8. Aceite operacional
