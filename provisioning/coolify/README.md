@@ -71,9 +71,9 @@ O healthcheck da Evolution consulta `/license/status` e só aprova `status=activ
 
 ## Bootstrap idempotente
 
-Antes dos serviços permanentes, três jobs idempotentes preparam o banco compartilhado: `crm-schema-init` carrega o schema mestre somente quando o banco está vazio e rejeita banco existente sem ledger; `auth-migration-stamp` registra as migrations Auth já contidas no schema; `flow-db-init` cria o banco Flow somente se ausente.
+Antes dos serviços permanentes, cinco jobs idempotentes preparam os schemas: `crm-schema-init` carrega o schema mestre somente quando o banco está vazio e rejeita banco existente sem ledger; `auth-migration-init` registra as migrations Auth já representadas pelo schema e aplica apenas as pendentes; `flow-db-init` cria o banco Flow somente se ausente; `processor-migration-init` executa Alembic e seeders; e `flow-migration-init` executa TypeORM. Eles devem concluir com sucesso antes dos respectivos serviços permanentes.
 
-No primeiro deploy, defina temporariamente `ADMIN_BOOTSTRAP_PASSWORD`. Depois da preparação, o Auth executa migrations incrementais, aplica `bootstrap_auth.rb` sob advisory lock e só cria conta/administrador quando ausentes. O CRM executa migrations pelo entrypoint e aplica `artgenial.base` v1 pelo ledger oficial antes de iniciar o servidor.
+No primeiro deploy, defina temporariamente `ADMIN_BOOTSTRAP_PASSWORD`. Depois da preparação, o Auth apenas aplica `bootstrap_auth.rb` sob advisory lock e só cria conta/administrador quando ausentes. O `evo-crm` web é o único serviço permanente com `RUN_MIGRATIONS=true`; Sidekiq, Auth, Processor e Flow não alteram schema durante o startup normal. O CRM aplica `artgenial.base` v1 pelo ledger oficial antes de iniciar o servidor.
 
 Depois de comprovar login, conta e Base:
 
@@ -168,20 +168,49 @@ This topology is pull-only: Coolify must never build application source. The
 application images are published by CI only from `develop` or
 `artgenial/develop`; pull requests never receive registry credentials.
 
-Before changing the homologation resource, copy the successful workflow image
-references into Coolify. Prefer the digest shown by GHCR; a full 40-character
-commit tag is also accepted. Validate an exported, non-secret env file locally:
+Before changing the homologation resource, download the `hml-release-receipt`
+artifact from the successful `develop` workflow and copy its immutable
+`@sha256` image references into Coolify. Tags, including a full 40-character
+commit tag, are rejected, and every variable is bound to its own component
+repository.
+
+The local gate binds a non-secret exported image-variable file to that exact,
+eight-component receipt. It does **not** replace cryptographic verification of
+GitHub's signed provenance: for every image in the receipt, an authorized
+operator must verify the exact OCI reference through the GitHub API (not
+`--bundle-from-oci`) before editing the Coolify resource:
 
 ```sh
-python3 provisioning/coolify/validate_images.py /path/to/coolify-images.env
+# Authenticate to the private registry without printing credentials, then run
+# this for each receipt image reference.
+gh attestation verify "oci://$IMAGE_REFERENCE" \
+  --repo jeduardocampos10/artgenial-crm \
+  --signer-workflow github.com/jeduardocampos10/artgenial-crm/.github/workflows/hml-publish.yml \
+  --source-ref refs/heads/develop \
+  --source-digest "$RECEIPT_COMMIT" \
+  --deny-self-hosted-runners
+```
+
+Validate the same receipt and exported non-secret image variables locally:
+
+```sh
+python3 provisioning/coolify/validate_images.py \
+  --env /path/to/coolify-images.env \
+  --receipt /path/to/hml-release-receipt.json
 python3 -m unittest provisioning.tests.test_coolify
 ```
+
+The receipt and successful verifier output are mandatory evidence for the
+homologation change record. A receipt alone is not cryptographic proof, and no
+Coolify change is authorized merely because this local command succeeds.
 
 Required image variables are `AUTH_IMAGE`, `CRM_IMAGE`, `FRONTEND_IMAGE`,
 `CORE_IMAGE`, `PROCESSOR_IMAGE`, `BOT_RUNTIME_IMAGE`, `EVOLUTION_API_IMAGE`, and
 `FLOW_IMAGE`. `CRM_IMAGE` is deliberately shared by schema-init, web, and
-Sidekiq; `AUTH_IMAGE` is shared by migration-stamp, web, and Sidekiq.
+Sidekiq; `AUTH_IMAGE` is shared by the Auth migration job, web, and Sidekiq.
 
 Do not point this file at the production `artgenial-crm` resource or
 `crm.artgenial.com.br`. Promotion is a separate, reviewed operation after all
-component workflows and the root CI are green.
+component workflows and the root CI are green. This receipt/provenance process
+remains a release-preparation gate only; it never authorizes a Coolify deploy,
+restart, or production action.

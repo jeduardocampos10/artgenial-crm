@@ -1,10 +1,12 @@
+import json
 import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from provisioning.coolify.validate_images import IMAGE_VARIABLES, validate
+from provisioning.coolify.hml_release_receipt import COMPONENTS, assemble, component_receipt, validate_receipt
+from provisioning.coolify.validate_images import IMAGE_VARIABLES, validate, validate_release
 
 
 PROVISIONING = Path(__file__).resolve().parents[1]
@@ -30,7 +32,8 @@ class CoolifyComposeTests(unittest.TestCase):
                 "postgres", "redis", "rabbitmq", "clickhouse", "evo-auth",
                 "evo-auth-sidekiq", "evo-crm", "evo-crm-sidekiq", "evo-core",
                 "evo-processor", "evo-bot-runtime", "evolution-api", "evo-flow",
-                "evo-frontend", "crm-schema-init", "auth-migration-stamp", "flow-db-init",
+                "evo-frontend", "crm-schema-init", "auth-migration-init", "flow-db-init",
+                "processor-migration-init", "flow-migration-init",
             },
         )
 
@@ -145,17 +148,43 @@ class CoolifyComposeTests(unittest.TestCase):
         self.assertNotRegex(self.text, r"(?m)^\s+TELEMETRY:\s")
         self.assertIn("SERVICE_ROLE: sidekiq", self.text)
 
-    def test_shared_schema_and_flow_database_are_prepared_idempotently(self):
-        self.assertIn("crm-schema-init: {condition: service_completed_successfully}", self.text)
-        self.assertIn("auth-migration-stamp: {condition: service_completed_successfully}", self.text)
-        self.assertIn("flow-db-init: {condition: service_completed_successfully}", self.text)
+    def test_schema_migrations_are_one_shot_except_for_the_crm_web_owner(self):
+        for dependency in (
+            "crm-schema-init: {condition: service_completed_successfully}",
+            "auth-migration-init: {condition: service_completed_successfully}",
+            "flow-db-init: {condition: service_completed_successfully}",
+            "processor-migration-init: {condition: service_completed_successfully}",
+            "flow-migration-init: {condition: service_completed_successfully}",
+        ):
+            self.assertIn(dependency, self.text)
+        self.assertNotIn("auth-migration-stamp", self.text)
         self.assertNotIn("mark_auth_migrations.rb:/opt/artgenial/mark_auth_migrations.rb:ro", self.text)
         self.assertNotIn("prepare-shared-schema.sh:/opt/artgenial/prepare-shared-schema.sh:ro", self.text)
         self.assertIn("/opt/artgenial/mark_auth_migrations.rb", self.text)
         self.assertIn("/opt/artgenial/prepare-shared-schema.sh", self.text)
         self.assertIn("SELECT 1 FROM pg_database", self.text)
-        self.assertEqual(self.text.count('restart: "no"'), 3)
-        self.assertEqual(self.text.count("exclude_from_hc: true"), 3)
+        self.assertEqual(self.text.count('restart: "no"'), 5)
+        self.assertEqual(self.text.count("exclude_from_hc: true"), 5)
+
+        auth = self.text.split("\n  evo-auth:\n", 1)[1].split("\n  evo-auth-sidekiq:\n", 1)[0]
+        processor = self.text.split("\n  evo-processor:\n", 1)[1].split("\n  evo-bot-runtime:\n", 1)[0]
+        flow = self.text.split("\n  evo-flow:\n", 1)[1].split("\n  evo-frontend:\n", 1)[0]
+        crm = self.text.split("\n  evo-crm:\n", 1)[1].split("\n  evo-crm-sidekiq:\n", 1)[0]
+        self.assertNotIn("db:migrate", auth)
+        self.assertNotIn("alembic upgrade", processor)
+        self.assertNotIn("migration:run", flow)
+        self.assertIn('RUN_MIGRATIONS: "true"', crm)
+        self.assertEqual(len(re.findall(r'(?m)^      RUN_MIGRATIONS: "true"$', self.text)), 1)
+        self.assertIn('FLOW_RUN_MIGRATIONS: "true"', self.text)
+        self.assertIn('FLOW_RUN_MIGRATIONS: "false"', flow)
+        flow_entrypoint = (PROVISIONING / "commercial" / "flow-entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('if [ "${FLOW_RUN_MIGRATIONS:-false}" = "true" ]; then', flow_entrypoint)
+        self.assertLess(
+            flow_entrypoint.index('FLOW_RUN_MIGRATIONS'),
+            flow_entrypoint.index('node_modules/.bin/typeorm migration:run'),
+        )
+        self.assertEqual(flow_entrypoint.count('node_modules/.bin/typeorm migration:run'), 1)
+
         stamp = (PROVISIONING / "commercial" / "mark_auth_migrations.rb").read_text(encoding="utf-8")
         self.assertIn("Auth migration stamp skipped for existing installation", stamp)
         self.assertIn('connection.select_value("SELECT to_regclass(\'public.users\')")', stamp)
@@ -265,7 +294,9 @@ class CoolifyComposeTests(unittest.TestCase):
     def test_web_workers_and_one_shots_reuse_the_same_images(self):
         self.assertEqual(self.text.count("image: ${CRM_IMAGE:?}"), 3)
         self.assertEqual(self.text.count("image: ${AUTH_IMAGE:?}"), 3)
-        for variable in set(IMAGE_VARIABLES) - {"CRM_IMAGE", "AUTH_IMAGE"}:
+        self.assertEqual(self.text.count("image: ${PROCESSOR_IMAGE:?}"), 2)
+        self.assertEqual(self.text.count("image: ${FLOW_IMAGE:?}"), 2)
+        for variable in set(IMAGE_VARIABLES) - {"CRM_IMAGE", "AUTH_IMAGE", "PROCESSOR_IMAGE", "FLOW_IMAGE"}:
             self.assertEqual(self.text.count(f"image: ${{{variable}:?}}"), 1, variable)
 
     def test_cpu_limits_never_exceed_one_core(self):
@@ -275,17 +306,76 @@ class CoolifyComposeTests(unittest.TestCase):
         self.assertIn(0.25, limits)
         self.assertIn(0.5, limits)
 
-    def test_image_validator_accepts_only_digest_or_full_commit(self):
+    def test_homologation_ci_attests_and_assembles_release_receipt(self):
+        workflow = (PROVISIONING.parent / ".github" / "workflows" / "hml-publish.yml").read_text(encoding="utf-8")
+        publish = workflow.split("  publish:\n", 1)[1].split("\n  assemble-receipt:\n", 1)[0]
+        self.assertIn("id: build", publish)
+        self.assertIn("id-token: write", publish)
+        self.assertIn("attestations: write", publish)
+        self.assertIn("artifact-metadata: write", publish)
+        self.assertIn("uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6", publish)
+        self.assertIn("subject-name: ghcr.io/jeduardocampos10/artgenial-hml-${{ matrix.component }}", publish)
+        self.assertIn("subject-digest: ${{ steps.build.outputs.digest }}", publish)
+        self.assertIn("push-to-registry: true", publish)
+        self.assertLess(publish.index("id: build"), publish.index("id: attest"))
+        self.assertLess(publish.index("id: attest"), publish.index("Create component release receipt"))
+        self.assertIn("ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}", publish)
+        self.assertIn("ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}", publish)
+        self.assertIn("name: hml-component-receipt-${{ matrix.component }}", publish)
+        assembly = workflow.split("  assemble-receipt:\n", 1)[1]
+        self.assertIn("needs: publish", assembly)
+        self.assertIn("pattern: hml-component-receipt-*", assembly)
+        self.assertIn('test "$#" -eq 8', assembly)
+        self.assertIn("name: hml-release-receipt", assembly)
+
+    def release_receipt(self):
         digest = "a" * 64
-        commit = "b" * 40
+        source = {"commit": "b" * 40, "run_id": "123", "run_attempt": "1"}
+        components = [
+            component_receipt(
+                component=component,
+                digest=f"sha256:{digest}",
+                attestation_id=str(index + 1),
+                attestation_url=(
+                    f"https://github.com/jeduardocampos10/artgenial-crm/attestations/{index + 1}"
+                ),
+                **source,
+            )
+            for index, component in enumerate(COMPONENTS)
+        ]
+        return assemble(components)
+
+    def test_release_receipt_binds_all_eight_image_variables(self):
+        receipt = self.release_receipt()
+        values = {image["variable"]: image["reference"] for image in receipt["images"]}
+        self.assertEqual(validate_receipt(receipt), [])
+        self.assertEqual(validate_release(values, receipt), [])
+        values["CRM_IMAGE"] = values["FLOW_IMAGE"]
+        self.assertTrue(validate_release(values, receipt))
+
+    def test_release_receipt_rejects_missing_duplicate_or_wrong_source(self):
+        receipt = self.release_receipt()
+        receipt["images"].pop()
+        self.assertTrue(validate_receipt(receipt))
+        receipt = self.release_receipt()
+        receipt["images"].append(receipt["images"][0])
+        self.assertTrue(validate_receipt(receipt))
+        receipt = self.release_receipt()
+        receipt["source"]["ref"] = "refs/heads/main"
+        self.assertTrue(validate_receipt(receipt))
+
+    def test_image_validator_accepts_only_digest_pinned_images(self):
+        digest = "a" * 64
         valid = {
-            variable: f"ghcr.io/jeduardocampos10/artgenial-hml-{variable.lower().replace('_image', '').replace('_', '-')}:{commit}"
+            variable: f"ghcr.io/jeduardocampos10/artgenial-hml-{variable.lower().replace('_image', '').replace('_', '-')}@sha256:{digest}"
             for variable in IMAGE_VARIABLES
         }
         self.assertEqual(validate(valid), [])
-        valid["CRM_IMAGE"] = f"ghcr.io/jeduardocampos10/artgenial-hml-crm@sha256:{digest}"
-        self.assertEqual(validate(valid), [])
         valid["CRM_IMAGE"] = "ghcr.io/jeduardocampos10/artgenial-hml-crm:develop"
+        self.assertEqual(len(validate(valid)), 1)
+        valid["CRM_IMAGE"] = "ghcr.io/jeduardocampos10/artgenial-hml-crm:" + ("b" * 40)
+        self.assertEqual(len(validate(valid)), 1)
+        valid["CRM_IMAGE"] = f"ghcr.io/jeduardocampos10/artgenial-hml-flow@sha256:{digest}"
         self.assertEqual(len(validate(valid)), 1)
 
     def test_data_services_remain_private(self):
